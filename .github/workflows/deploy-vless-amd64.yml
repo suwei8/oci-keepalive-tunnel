@@ -143,6 +143,80 @@ jobs:
             fi
           }
           
+          cat > /tmp/x25519_tool.py <<'PY'
+          import base64
+          import json
+          import os
+          import sys
+
+          P = 2**255 - 19
+          A24 = 121665
+
+
+          def b64e(data):
+              return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+          def b64d(text):
+              return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+          def clamp_scalar(data):
+              scalar = bytearray(data)
+              scalar[0] &= 248
+              scalar[31] &= 127
+              scalar[31] |= 64
+              return bytes(scalar)
+
+
+          def x25519_public_key(private_key):
+              n = int.from_bytes(clamp_scalar(private_key), "little")
+              x1 = 9
+              x2, z2 = 1, 0
+              x3, z3 = 9, 1
+              swap = 0
+              for bit in range(254, -1, -1):
+                  kt = (n >> bit) & 1
+                  swap ^= kt
+                  if swap:
+                      x2, x3 = x3, x2
+                      z2, z3 = z3, z2
+                  swap = kt
+                  a = (x2 + z2) % P
+                  aa = a * a % P
+                  b = (x2 - z2) % P
+                  bb = b * b % P
+                  e = (aa - bb) % P
+                  c = (x3 + z3) % P
+                  d = (x3 - z3) % P
+                  da = d * a % P
+                  cb = c * b % P
+                  x3 = (da + cb) ** 2 % P
+                  z3 = x1 * (da - cb) ** 2 % P
+                  x2 = aa * bb % P
+                  z2 = e * (aa + A24 * e) % P
+              if swap:
+                  x2, x3 = x3, x2
+                  z2, z3 = z3, z2
+              return (x2 * pow(z2, P - 2, P) % P).to_bytes(32, "little")
+
+
+          if sys.argv[1] == "generate":
+              private_key = clamp_scalar(os.urandom(32))
+              print(b64e(private_key), b64e(x25519_public_key(private_key)))
+          elif sys.argv[1] == "public":
+              print(b64e(x25519_public_key(b64d(sys.argv[2]))))
+          elif sys.argv[1] == "extract":
+              try:
+                  config = json.loads(base64.b64decode(sys.argv[2]))
+                  for inbound in config.get("inbounds", []):
+                      if inbound.get("port") == 5443 and inbound.get("protocol") == "vless":
+                          print(inbound.get("settings", {}).get("decryption", ""))
+                          break
+              except Exception:
+                  pass
+          PY
+
           NODES_INFO=""
           NODES_DIRECT_INFO=""
           DEPLOYED_COUNT=0
@@ -261,11 +335,50 @@ jobs:
               XRAY_DOMAIN_STRATEGY="UseIPv6"
               echo ">>> 检测到纯 IPv6 主机，直连入口将监听 ::，Xray 出站使用 ${XRAY_DOMAIN_STRATEGY}"
             fi
+
+            DIRECT_DECRYPTION=""
+            DIRECT_ENCRYPTION=""
+            DIRECT_CONFIG_NEEDS_MIGRATION="false"
+            if [ "$PROXY_DOMAIN" != "null" ] && [ -n "$PROXY_DOMAIN" ]; then
+              echo ">>> 准备直连 VLESS Encryption..."
+              REMOTE_CONFIG_B64=$(sshpass -p "$SSH_PASSWORD" ssh $SSH_OPTS -n -p "$SSH_PORT" "${CURRENT_SSH_USER}@$SSH_DEST" 'base64 -w 0 /etc/xray/config.json 2>/dev/null || true' 2>/dev/null | tail -1 | tr -d '[:space:]') || true
+              EXISTING_DECRYPTION=$(python3 /tmp/x25519_tool.py extract "$REMOTE_CONFIG_B64" 2>/dev/null || true)
+              DIRECT_PRIVATE_KEY=""
+              DIRECT_PUBLIC_KEY=""
+              case "$EXISTING_DECRYPTION" in
+                mlkem768x25519plus.native.600s.*)
+                  DIRECT_DECRYPTION="$EXISTING_DECRYPTION"
+                  DIRECT_PRIVATE_KEY="${DIRECT_DECRYPTION##*.}"
+                  ;;
+              esac
+              if [ ${#DIRECT_PRIVATE_KEY} -ne 43 ]; then
+                read -r DIRECT_PRIVATE_KEY DIRECT_PUBLIC_KEY <<< "$(python3 /tmp/x25519_tool.py generate)"
+                DIRECT_DECRYPTION="mlkem768x25519plus.native.600s.${DIRECT_PRIVATE_KEY}"
+                DIRECT_CONFIG_NEEDS_MIGRATION="true"
+              fi
+              if [ -z "$DIRECT_PUBLIC_KEY" ]; then
+                DIRECT_PUBLIC_KEY=$(python3 /tmp/x25519_tool.py public "$DIRECT_PRIVATE_KEY" 2>/dev/null || true)
+              fi
+              if [ ${#DIRECT_PUBLIC_KEY} -ne 43 ]; then
+                echo "❌ 无法生成直连 VLESS Encryption 密钥: $HOST_NAME"
+                FAILED_COUNT=$((FAILED_COUNT + 1))
+                kill $TUNNEL_PID 2>/dev/null || true
+                continue
+              fi
+              DIRECT_ENCRYPTION="mlkem768x25519plus.native.0rtt.${DIRECT_PUBLIC_KEY}"
+              echo "::add-mask::$DIRECT_PRIVATE_KEY"
+              echo "::add-mask::$DIRECT_DECRYPTION"
+              if [ "$DIRECT_CONFIG_NEEDS_MIGRATION" = "true" ]; then
+                echo ">>> 直连入口需要迁移到 VLESS Encryption"
+              else
+                echo ">>> 复用现有直连 VLESS Encryption 密钥"
+              fi
+            fi
             
             # 检查 xray-vless 服务状态 (使用 systemd)
             SERVICE_ACTIVE=$(sshpass -p "$SSH_PASSWORD" ssh $SSH_OPTS -n -p "$SSH_PORT" "${CURRENT_SSH_USER}@$SSH_DEST" "echo '#!/bin/sh' > ~/.askpass.sh; echo 'echo \"\$SSH_PASSWORD\"' >> ~/.askpass.sh; chmod +x ~/.askpass.sh; export SUDO_ASKPASS=~/.askpass.sh; sudo() { command sudo -A \"\$@\"; }; export -f sudo; sudo systemctl is-active xray-vless 2>/dev/null || echo 'inactive'" 2>&1 | tail -1) || true
             
-            if [ "$SERVICE_ACTIVE" = "active" ] && [ "$FORCE_REDEPLOY" != "true" ]; then
+            if [ "$SERVICE_ACTIVE" = "active" ] && [ "$FORCE_REDEPLOY" != "true" ] && [ "$DIRECT_CONFIG_NEEDS_MIGRATION" != "true" ]; then
               echo "⏭️ 服务运行中，检查配置后跳过"
               
               # 即使跳过部署也检查 DNS 记录 (Cloudflare Tunnel)
@@ -372,7 +485,7 @@ jobs:
               
               # 2. 直连免流链接 (如果 proxy_domains 存在)
               if [ "$PROXY_DOMAIN" != "null" ] && [ -n "$PROXY_DOMAIN" ]; then
-                 NODES_DIRECT_INFO="${NODES_DIRECT_INFO}vless://${VLESS_UUID}@${PROXY_DOMAIN}:5443?encryption=none&security=none&type=ws&host=a.189.cn&path=%2F#${HOST_NAME}-直连免流\n"
+                 NODES_DIRECT_INFO="${NODES_DIRECT_INFO}vless://${VLESS_UUID}@${PROXY_DOMAIN}:5443?encryption=${DIRECT_ENCRYPTION}&security=none&type=ws&host=a.189.cn&path=%2F#${HOST_NAME}-直连免流\n"
               fi
               
               kill $TUNNEL_PID 2>/dev/null || true
@@ -597,8 +710,8 @@ jobs:
               sudo netfilter-persistent save 2>/dev/null || true
               
               # 检查安装
-              if [ ! -f /usr/local/bin/xray ]; then
-                echo '>>> 安装 Xray (AMD64)...'
+              if [ -s /tmp/xray.zip ]; then
+                echo '>>> 安装/更新 Xray (AMD64)...'
                 cd /tmp
                 if [ ! -s xray.zip ] || ! unzip -tq xray.zip >/dev/null 2>&1; then
                   echo '❌ 远端缺少有效的 Xray 安装包'
@@ -623,12 +736,13 @@ jobs:
             if [ "$PROXY_DOMAIN" != "null" ] && [ -n "$PROXY_DOMAIN" ]; then HAS_DIRECT="true"; fi
 
             if [ "$HAS_TUNNEL" = "true" ] && [ "$HAS_DIRECT" = "true" ]; then
-              # 双入口配置 (Tunnel + Direct No-TLS)
+              # 双入口配置 (Tunnel + Direct VLESS Encryption)
               XRAY_CONFIG=$(jq -n \
                 --arg uuid "$VLESS_UUID" \
                 --arg host "a.189.cn" \
                 --arg direct_listen "$DIRECT_LISTEN" \
                 --arg domain_strategy "$XRAY_DOMAIN_STRATEGY" \
+                --arg direct_decryption "$DIRECT_DECRYPTION" \
                 '{
                   log: {loglevel: "warning"},
                   inbounds: [
@@ -643,20 +757,21 @@ jobs:
                       port: 5443,
                       listen: $direct_listen,
                       protocol: "vless",
-                      settings: {clients: [{id: $uuid, level: 0}], decryption: "none"},
+                      settings: {clients: [{id: $uuid, level: 0}], decryption: $direct_decryption},
                       streamSettings: {network: "ws", wsSettings: {path: "/", headers: {Host: $host}}}
                     }
                   ],
                   outbounds: [{protocol: "freedom", settings: {domainStrategy: $domain_strategy}}]
                 }')
-              echo "✅ 配置包含: Tunnel + Direct VLESS (无 TLS)"
+              echo "✅ 配置包含: Tunnel + Direct VLESS Encryption"
             elif [ "$HAS_DIRECT" = "true" ]; then
-              # 单入口配置 (仅 Direct No-TLS)
+              # 单入口配置 (仅 Direct VLESS Encryption)
               XRAY_CONFIG=$(jq -n \
                 --arg uuid "$VLESS_UUID" \
                 --arg host "a.189.cn" \
                 --arg direct_listen "$DIRECT_LISTEN" \
                 --arg domain_strategy "$XRAY_DOMAIN_STRATEGY" \
+                --arg direct_decryption "$DIRECT_DECRYPTION" \
                 '{
                   log: {loglevel: "warning"},
                   inbounds: [
@@ -664,18 +779,19 @@ jobs:
                       port: 5443,
                       listen: $direct_listen,
                       protocol: "vless",
-                      settings: {clients: [{id: $uuid, level: 0}], decryption: "none"},
+                      settings: {clients: [{id: $uuid, level: 0}], decryption: $direct_decryption},
                       streamSettings: {network: "ws", wsSettings: {path: "/", headers: {Host: $host}}}
                     }
                   ],
                   outbounds: [{protocol: "freedom", settings: {domainStrategy: $domain_strategy}}]
                 }')
-              echo "✅ 配置包含: 仅 Direct VLESS (无 TLS)"
+              echo "✅ 配置包含: 仅 Direct VLESS Encryption"
             elif [ "$HAS_TUNNEL" = "true" ]; then
                # 单入口配置 (仅 Tunnel)
               XRAY_CONFIG=$(jq -n \
                 --arg uuid "$VLESS_UUID" \
                 --arg domain_strategy "$XRAY_DOMAIN_STRATEGY" \
+                --arg direct_decryption "$DIRECT_DECRYPTION" \
                 '{
                   log: {loglevel: "warning"},
                   inbounds: [
@@ -738,9 +854,9 @@ jobs:
                 NODES_INFO="${NODES_INFO}vless://${VLESS_UUID}@${VLESS_HOST}:443?encryption=none&security=tls&sni=${VLESS_HOST}&type=ws&host=${VLESS_HOST}&path=%2Flibrary1629#${HOST_NAME}-Tunnel\n"
               fi
               
-              # 2. 直连免流节点 (无 TLS)
+              # 2. 直连免流节点
               if [ "$PROXY_DOMAIN" != "null" ] && [ -n "$PROXY_DOMAIN" ]; then
-                 NODES_DIRECT_INFO="${NODES_DIRECT_INFO}vless://${VLESS_UUID}@${PROXY_DOMAIN}:5443?encryption=none&security=none&type=ws&host=a.189.cn&path=%2F#${HOST_NAME}-直连免流\n"
+                 NODES_DIRECT_INFO="${NODES_DIRECT_INFO}vless://${VLESS_UUID}@${PROXY_DOMAIN}:5443?encryption=${DIRECT_ENCRYPTION}&security=none&type=ws&host=a.189.cn&path=%2F#${HOST_NAME}-直连免流\n"
               fi
             else
               echo "❌ 部署失败: $HOST_NAME"
